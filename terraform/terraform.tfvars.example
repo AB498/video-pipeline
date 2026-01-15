@@ -1,0 +1,44 @@
+# Example Terraform Variables
+# Copy this file to terraform.tfvars and update with your values
+
+# Required: Your GCP Project ID
+project_id = "your-gcp-project-id"
+
+# Optional: Override defaults
+region       = "us-central1"
+cluster_name = "video-pipeline-cluster"
+environment  = "production"
+
+# Node pool scaling
+general_node_count_min  = 3
+general_node_count_max  = 10
+highcpu_node_count_min  = 2
+highcpu_node_count_max  = 20
+
+# Machine types
+general_machine_type = "n2-standard-4"
+highcpu_machine_type = "c2-standard-8"
+
+# Network configuration
+network_name = "video-pipeline-network"
+subnet_name  = "video-pipeline-subnet"
+subnet_cidr  = "10.0.0.0/20"
+
+# Private cluster settings
+enable_private_nodes    = true
+enable_private_endpoint = false
+
+# Authorized networks (optional)
+# authorized_networks = [
+#   {
+#     cidr_block   = "203.0.113.0/24"
+#     display_name = "Office Network"
+#   }
+# ]
+
+# Resource labels
+labels = {
+  project    = "video-pipeline"
+  managed-by = "terraform"
+  team       = "ml-ops"
+}

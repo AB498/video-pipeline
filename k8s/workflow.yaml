@@ -1,0 +1,269 @@
+---
+# Argo Workflow Definition for Parallel Video Pipeline
+# This workflow orchestrates a 4-phase video processing pipeline with dynamic parallelism
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: video-pipeline-
+  namespace: video-pipeline
+  labels:
+    app: video-pipeline
+    workflows.argoproj.io/archive-strategy: "true"
+spec:
+  # Entry point is the DAG template that defines the workflow structure
+  entrypoint: video-processing-dag
+  
+  # Workflow-level arguments
+  arguments:
+    parameters:
+    - name: data-dir
+      value: "/data"
+    - name: intervals
+      value: '["0-100", "100-200", "200-300"]'
+    - name: image
+      value: "acme-video-pipeline:latest"
+  
+  # Shared volume for all pods
+  volumes:
+  - name: shared-data
+    persistentVolumeClaim:
+      claimName: video-pipeline-pvc
+  
+  # Service account for workflow execution
+  serviceAccountName: argo-workflow
+  
+  # Workflow timeout (30 minutes)
+  activeDeadlineSeconds: 1800
+  
+  # Template definitions
+  templates:
+  
+  # DAG template - defines the workflow dependencies
+  - name: video-processing-dag
+    dag:
+      tasks:
+      # Phase 0: Initialize workflow
+      - name: phase-0-init
+        template: phase-0-template
+      
+      # Phase 1 + Phase 2 for interval 0-100
+      - name: phase-1-process-0
+        template: phase-1-template
+        dependencies: [phase-0-init]
+        arguments:
+          parameters:
+          - name: interval
+            value: "0-100"
+      
+      - name: phase-2-analyze-0
+        template: phase-2-template
+        dependencies: [phase-1-process-0]
+        arguments:
+          parameters:
+          - name: interval
+            value: "0-100"
+      
+      # Phase 1 + Phase 2 for interval 100-200
+      - name: phase-1-process-1
+        template: phase-1-template
+        dependencies: [phase-0-init]
+        arguments:
+          parameters:
+          - name: interval
+            value: "100-200"
+      
+      - name: phase-2-analyze-1
+        template: phase-2-template
+        dependencies: [phase-1-process-1]
+        arguments:
+          parameters:
+          - name: interval
+            value: "100-200"
+      
+      # Phase 1 + Phase 2 for interval 200-300
+      - name: phase-1-process-2
+        template: phase-1-template
+        dependencies: [phase-0-init]
+        arguments:
+          parameters:
+          - name: interval
+            value: "200-300"
+      
+      - name: phase-2-analyze-2
+        template: phase-2-template
+        dependencies: [phase-1-process-2]
+        arguments:
+          parameters:
+          - name: interval
+            value: "200-300"
+      
+      # Phase 3: Fan-in aggregation (waits for all Phase 2 tasks)
+      - name: phase-3-aggregate
+        template: phase-3-template
+        dependencies: [phase-2-analyze-0, phase-2-analyze-1, phase-2-analyze-2]
+  
+  # Phase 0 Template: Initialize workflow
+  - name: phase-0-template
+    metadata:
+      labels:
+        phase: "0"
+        task: init
+    container:
+      image: "{{workflow.parameters.image}}"
+      imagePullPolicy: IfNotPresent
+      command: [python]
+      args:
+        - phase0.py
+        - --data-dir
+        - "{{workflow.parameters.data-dir}}"
+      securityContext:
+        runAsUser: 0
+      resources:
+        requests:
+          memory: "128Mi"
+          cpu: "100m"
+        limits:
+          memory: "256Mi"
+          cpu: "200m"
+      volumeMounts:
+      - name: shared-data
+        mountPath: /data
+    # Node affinity for general nodes
+    affinity:
+      nodeAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+            - key: node-type
+              operator: In
+              values:
+              - general
+  
+  # Phase 1 Template: Heavy processing per interval
+  - name: phase-1-template
+    inputs:
+      parameters:
+      - name: interval
+    metadata:
+      labels:
+        phase: "1"
+        task: process
+    container:
+      image: "{{workflow.parameters.image}}"
+      imagePullPolicy: IfNotPresent
+      command: [python]
+      args:
+        - phase1.py
+        - --data-dir
+        - "{{workflow.parameters.data-dir}}"
+        - --interval
+        - "{{inputs.parameters.interval}}"
+      securityContext:
+        runAsUser: 0
+      resources:
+        requests:
+          memory: "512Mi"
+          cpu: "1000m"
+        limits:
+          memory: "1Gi"
+          cpu: "2000m"
+      volumeMounts:
+      - name: shared-data
+        mountPath: /data
+    # Node affinity for high-CPU nodes with tolerations
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+          - matchExpressions:
+            - key: node-type
+              operator: In
+              values:
+              - high-cpu
+    tolerations:
+    - key: workload
+      operator: Equal
+      value: compute-intensive
+      effect: NoSchedule
+  
+  # Phase 2 Template: Intermediate analysis per interval
+  - name: phase-2-template
+    inputs:
+      parameters:
+      - name: interval
+    metadata:
+      labels:
+        phase: "2"
+        task: analyze
+    container:
+      image: "{{workflow.parameters.image}}"
+      imagePullPolicy: IfNotPresent
+      command: [python]
+      args:
+        - phase2.py
+        - --data-dir
+        - "{{workflow.parameters.data-dir}}"
+        - --interval
+        - "{{inputs.parameters.interval}}"
+      securityContext:
+        runAsUser: 0
+      resources:
+        requests:
+          memory: "256Mi"
+          cpu: "500m"
+        limits:
+          memory: "512Mi"
+          cpu: "1000m"
+      volumeMounts:
+      - name: shared-data
+        mountPath: /data
+    # Node affinity for general nodes
+    affinity:
+      nodeAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+            - key: node-type
+              operator: In
+              values:
+              - general
+  
+  # Phase 3 Template: Aggregate all results
+  - name: phase-3-template
+    metadata:
+      labels:
+        phase: "3"
+        task: aggregate
+    container:
+      image: "{{workflow.parameters.image}}"
+      imagePullPolicy: IfNotPresent
+      command: [python]
+      args:
+        - phase3.py
+        - --data-dir
+        - "{{workflow.parameters.data-dir}}"
+      securityContext:
+        runAsUser: 0
+      resources:
+        requests:
+          memory: "256Mi"
+          cpu: "200m"
+        limits:
+          memory: "512Mi"
+          cpu: "500m"
+      volumeMounts:
+      - name: shared-data
+        mountPath: /data
+    # Node affinity for general nodes
+    affinity:
+      nodeAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+            - key: node-type
+              operator: In
+              values:
+              - general

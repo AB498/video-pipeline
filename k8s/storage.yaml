@@ -1,0 +1,36 @@
+---
+# PersistentVolume for shared data storage
+# Using hostPath for local Kind cluster
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: video-pipeline-pv
+  labels:
+    app: video-pipeline
+    type: local
+spec:
+  storageClassName: manual
+  capacity:
+    storage: 10Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  hostPath:
+    path: "/mnt/data/video-pipeline"
+    type: DirectoryOrCreate
+---
+# PersistentVolumeClaim for workflow pods
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: video-pipeline-pvc
+  namespace: video-pipeline
+  labels:
+    app: video-pipeline
+spec:
+  storageClassName: manual
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi

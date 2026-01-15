@@ -1,0 +1,119 @@
+# Default values for video-pipeline Helm chart
+
+# Namespace configuration
+namespace:
+  name: video-pipeline
+  create: true
+
+# Docker image configuration
+image:
+  repository: video-pipeline
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# Storage configuration
+storage:
+  # For local development (Kind)
+  storageClass: manual
+  accessMode: ReadWriteMany
+  size: 10Gi
+  # For production (GKE)
+  # storageClass: standard-rwo
+  # Use GCS for artifacts instead of PV
+
+# Workflow parameters
+workflow:
+  dataDir: /data
+  intervals:
+    - "0-100"
+    - "100-200"
+    - "200-300"
+
+# Resource limits per phase
+resources:
+  phase0:
+    requests:
+      memory: "128Mi"
+      cpu: "100m"
+    limits:
+      memory: "256Mi"
+      cpu: "200m"
+  
+  phase1:
+    requests:
+      memory: "512Mi"
+      cpu: "1000m"
+    limits:
+      memory: "1Gi"
+      cpu: "2000m"
+  
+  phase2:
+    requests:
+      memory: "256Mi"
+      cpu: "500m"
+    limits:
+      memory: "512Mi"
+      cpu: "1000m"
+  
+  phase3:
+    requests:
+      memory: "256Mi"
+      cpu: "200m"
+    limits:
+      memory: "512Mi"
+      cpu: "500m"
+
+# Node affinity and scheduling
+nodeAffinity:
+  # General node pool selector
+  general:
+    enabled: true
+    key: node-type
+    value: general
+  
+  # High-CPU node pool selector
+  highCpu:
+    enabled: true
+    key: node-type
+    value: high-cpu
+    # Taint that Phase 1 must tolerate
+    taint:
+      key: workload
+      value: compute-intensive
+      effect: NoSchedule
+
+# RBAC configuration
+rbac:
+  create: true
+  serviceAccount:
+    name: argo-workflow
+    annotations: {}
+    # For GKE with Workload Identity:
+    # annotations:
+    #   iam.gke.io/gcp-service-account: "PROJECT_ID.svc.id.goog"
+
+# Argo Workflows configuration
+argo:
+  # Install Argo Workflows as dependency
+  install: false
+  version: "v3.5.5"
+  namespace: argo
+
+# Monitoring and logging
+monitoring:
+  enabled: false
+  prometheus:
+    enabled: false
+  grafana:
+    enabled: false
+
+# Environment-specific overrides
+environment: development
+
+# Labels applied to all resources
+labels:
+  app: video-pipeline
+  managed-by: helm
+
+# Annotations applied to all resources
+annotations: {}

@@ -1,0 +1,14 @@
+apiVersion: v2
+name: video-pipeline
+description: A Helm chart for Video Pipeline with Argo Workflows
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - video-processing
+  - argo-workflows
+  - kubernetes
+  - pipeline
+home: https://github.com/AB498/video-pipeline
+sources:
+  - https://github.com/AB498/video-pipeline

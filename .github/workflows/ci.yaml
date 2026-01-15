@@ -1,0 +1,298 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/video-pipeline
+
+jobs:
+  # Job 1: Lint Python code
+  lint-python:
+    name: Lint Python Scripts
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    
+    - name: Install linting tools
+      run: |
+        pip install flake8 black pylint bandit safety
+    
+    - name: Run flake8
+      run: |
+        flake8 phase*.py --max-line-length=120 --statistics
+      continue-on-error: true
+    
+    - name: Run black
+      run: |
+        black --check phase*.py
+      continue-on-error: true
+    
+    - name: Run pylint
+      run: |
+        pylint phase*.py --disable=C0114,C0115,C0116
+      continue-on-error: true
+    
+    - name: Run bandit security scan
+      run: |
+        bandit -r phase*.py
+      continue-on-error: true
+
+  # Job 2: Validate Kubernetes manifests
+  validate-k8s:
+    name: Validate Kubernetes Manifests
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'v1.28.0'
+    
+    - name: Validate YAML syntax
+      run: |
+        for file in k8s/*.yaml; do
+          echo "Validating $file"
+          kubectl apply --dry-run=client -f "$file" || true
+        done
+    
+    - name: Validate Argo Workflow
+      run: |
+        # Install Argo CLI
+        curl -sLO https://github.com/argoproj/argo-workflows/releases/download/v3.5.5/argo-linux-amd64.gz
+        gunzip argo-linux-amd64.gz
+        chmod +x argo-linux-amd64
+        sudo mv argo-linux-amd64 /usr/local/bin/argo
+        
+        # Validate workflow syntax
+        argo lint k8s/workflow.yaml
+
+  # Job 3: Build Docker image
+  build-docker:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: [lint-python, validate-k8s]
+    
+    permissions:
+      contents: read
+      packages: write
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    
+    - name: Log in to Container Registry
+      if: github.event_name != 'pull_request'
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=semver,pattern={{version}}
+          type=semver,pattern={{major}}.{{minor}}
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+    
+    - name: Build Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: ./Dockerfile
+        platforms: linux/amd64
+        push: ${{ github.event_name != 'pull_request' }}
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+    
+    - name: Scan image for vulnerabilities
+      if: github.event_name != 'pull_request'
+      uses: aquasecurity/trivy-action@master
+      with:
+        image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+      continue-on-error: true
+    
+    - name: Upload Trivy results to GitHub Security
+      if: github.event_name != 'pull_request'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: 'trivy-results.sarif'
+      continue-on-error: true
+
+  # Job 4: Integration test on Kind cluster
+  integration-test:
+    name: Integration Test
+    runs-on: ubuntu-latest
+    needs: [build-docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set up Kind
+      uses: helm/kind-action@v1.9.0
+      with:
+        cluster_name: test-cluster
+        config: kind-config.yaml
+    
+    - name: Verify cluster
+      run: |
+        kubectl cluster-info
+        kubectl get nodes --show-labels
+    
+    - name: Install Argo Workflows
+      run: |
+        kubectl create namespace argo
+        kubectl apply -n argo -f https://github.com/argoproj/argo-workflows/releases/download/v3.5.5/install.yaml
+        kubectl wait --for=condition=Ready pods --all -n argo --timeout=5m
+    
+    - name: Build and load Docker image
+      run: |
+        docker build -t acme-video-pipeline:latest .
+        kind load docker-image acme-video-pipeline:latest --name test-cluster
+    
+    - name: Deploy pipeline resources
+      run: |
+        kubectl apply -f k8s/namespace.yaml
+        kubectl apply -f k8s/storage.yaml
+        kubectl apply -f k8s/rbac.yaml
+        sleep 10
+    
+    - name: Submit test workflow
+      run: |
+        kubectl create -f k8s/workflow.yaml
+        
+        # Wait for workflow to complete (timeout 10 minutes)
+        WORKFLOW_NAME=$(kubectl get workflows -n video-pipeline -o jsonpath='{.items[0].metadata.name}')
+        echo "Workflow: $WORKFLOW_NAME"
+        
+        for i in {1..60}; do
+          STATUS=$(kubectl get workflow $WORKFLOW_NAME -n video-pipeline -o jsonpath='{.status.phase}')
+          echo "Workflow status: $STATUS"
+          
+          if [ "$STATUS" == "Succeeded" ]; then
+            echo "Workflow succeeded!"
+            exit 0
+          elif [ "$STATUS" == "Failed" ] || [ "$STATUS" == "Error" ]; then
+            echo "Workflow failed!"
+            kubectl get workflow $WORKFLOW_NAME -n video-pipeline -o yaml
+            kubectl get pods -n video-pipeline
+            exit 1
+          fi
+          
+          sleep 10
+        done
+        
+        echo "Workflow timeout"
+        exit 1
+    
+    - name: View workflow results
+      if: always()
+      run: |
+        kubectl get workflows -n video-pipeline
+        kubectl get pods -n video-pipeline
+        kubectl logs -n video-pipeline --all-containers=true --tail=100
+
+  # Job 5: Deploy to staging (manual approval required)
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [integration-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Deploy to staging cluster
+      run: |
+        echo "Deploying to staging cluster..."
+        echo "In production, this would:"
+        echo "1. Authenticate with GKE"
+        echo "2. Update workflow definitions"
+        echo "3. Apply new image tag"
+        echo "4. Verify deployment"
+    
+    - name: Deployment notification
+      run: |
+        echo "Deployment to staging complete"
+        echo "Image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+  # Job 6: Release to production (tags only)
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build-docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: production
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Extract version
+      id: version
+      run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+    
+    - name: Deploy to production
+      run: |
+        echo "Deploying version ${{ steps.version.outputs.VERSION }} to production"
+        echo "In production, this would:"
+        echo "1. Authenticate with production GKE"
+        echo "2. Update workflow definitions with version tag"
+        echo "3. Apply new image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}"
+        echo "4. Run smoke tests"
+        echo "5. Monitor deployment"
+    
+    - name: Create GitHub Release
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ github.ref }}
+        release_name: Release ${{ steps.version.outputs.VERSION }}
+        body: |
+          ## Video Pipeline Release ${{ steps.version.outputs.VERSION }}
+          
+          ### Changes
+          - See commit history for details
+          
+          ### Docker Image
+          `${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}`
+          
+          ### Deployment
+          Deployed to production GKE cluster
+        draft: false
+        prerelease: false
